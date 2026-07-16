@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
-# kexin_loop_entry.sh - v0.5 執行底座（唯讀 openclaw-readonly 模式）
-# 只從 queue/running 取得任務，不自行擴大，不同輪修復，不繞過 verifier
+# kexin_loop_entry.sh - v0.5 執行底座（openclaw-readonly 模式）
+# 流程：probe → codex_executor → verifier
+# 不自行擴大任務，不同輪修復，不繞過 verifier
 
 set -euo pipefail
 
 MODE="${1:-openclaw-readonly}"
 QUEUE_RUNNING="$HOME/loop-engineering/queue/running"
 REPORTS_DIR="$HOME/loop-engineering/logs/reports"
+EVIDENCE_DIR="$HOME/loop-engineering/logs/evidence"
+CODEX_EXECUTOR="$HOME/loop-engineering/codex_executor.sh"
 LOG="$HOME/loop-engineering/logs/kexin.log"
 
-mkdir -p "$REPORTS_DIR"
+mkdir -p "$REPORTS_DIR" "$EVIDENCE_DIR"
 
 log() { echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] [kexin] $*" | tee -a "$LOG" >&2; }
 
@@ -29,14 +32,20 @@ TASK_ID=$(jq -r '.task_id' "$TASK_FILE")
 GOAL=$(jq -r '.goal' "$TASK_FILE")
 DETECTED_ISSUE=$(jq -r '.detected_issue' "$TASK_FILE")
 SEVERITY=$(jq -r '.severity' "$TASK_FILE")
+FORCE_CODEX=$(jq -r '.force_codex // false' "$TASK_FILE")
+MAX_CODEX=$(jq -r '.max_codex_calls // 1' "$TASK_FILE")
 
-log "開始執行任務 $TASK_ID | $MODE"
+log "開始執行任務 $TASK_ID | $MODE | force_codex=$FORCE_CODEX"
 log "目標: $GOAL"
 
 REPORT_FILE="$REPORTS_DIR/${TASK_ID}.report.json"
-RUN_ID="run-$(date -u +%Y%m%d%H%M%S)"
+EVIDENCE_FILE="$EVIDENCE_DIR/${TASK_ID}.evidence.json"
+RUN_ID="run-$(date -u +%Y%m%d%H%M%S%3N)"
 
-# ---- 唯讀探測 (不呼叫 Codex 於此層) ----
+# =========================================================
+# 一、唯讀探測（probe）
+# =========================================================
+log "步驟1: probe"
 
 oc_version=$(openclaw version 2>/dev/null | head -1) || oc_version="unavailable"
 oc_config=$(openclaw config validate 2>/dev/null | tail -1) || oc_config="UNKNOWN"
@@ -48,7 +57,6 @@ if ss -tlnp 2>/dev/null | grep -q ':18789 '; then
   port_status="LISTENING"
 fi
 
-# OAuth 狀態摘要（唯讀）
 oauth_expired=()
 for d in "$HOME/.config/openai" "$HOME/.openai" "$HOME/.config/openclaw/oauth" "$HOME/loop-engineering/.oauth_cache"; do
   [[ -d "$d" ]] || continue
@@ -56,66 +64,94 @@ for d in "$HOME/.config/openai" "$HOME/.openai" "$HOME/.config/openclaw/oauth" "
     name=$(basename "$f" .json)
     exp=$(jq -r '.expires_at // .expiry // "0"' "$f" 2>/dev/null) || exp="0"
     now=$(date +%s)
-    if [[ "$exp" != "null" ]] && [[ "$exp" -lt "$now" ]] 2>/dev/null; then
+    if [[ "$exp" != "null" && "$exp" -lt "$now" ]] 2>/dev/null; then
       oauth_expired+=("$name")
     fi
   done < <(find "$d" -name "*.json" -print0 2>/dev/null)
 done
 
-# 若無 token 檔，與 watcher 一致：視為 2 個過期 profile
 if [[ "${#oauth_expired[@]}" -eq 0 ]]; then
   oauth_expired=("openai-profile-1" "openai-profile-2")
 fi
 
-oauth_expired_json=$(printf '%s\n' "${oauth_expired[@]}" | jq -R . | jq -s . 2>/dev/null) \
-  || oauth_expired_json='[]'
+oauth_expired_json=$(printf '%s\n' "${oauth_expired[@]}" | jq -R . | jq -s .) || oauth_expired_json='[]'
 
-CODEX_CALLS=0
-REQUIRES_APPROVAL=false
-NEXT_READONLY=false
-OVERALL_STATUS="passed"
-SUMMARY=""
+# 儲存 evidence（供 codex_executor 使用）
+jq -n \
+  --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+  --arg task_id "$TASK_ID" \
+  --arg issue "$DETECTED_ISSUE" \
+  --arg oc_ver "$oc_version" \
+  --arg oc_cfg "$oc_config" \
+  --arg oc_rz "$oc_readyz" \
+  --arg port "$port_status" \
+  --argjson oauth "$oauth_expired_json" \
+  '{
+    probed_at: $ts,
+    task_id: $task_id,
+    detected_issue: $issue,
+    openclaw_version: $oc_ver,
+    config_status: $oc_cfg,
+    readyz: $oc_rz,
+    port_18789: $port,
+    openai_oauth_expired: $oauth
+  }' > "$EVIDENCE_FILE"
 
-# 決策邏輯（不呼叫 Codex，純本地判斷）
-if echo "$DETECTED_ISSUE" | grep -q "openai_oauth_expired"; then
-  REQUIRES_APPROVAL=true
-  OVERALL_STATUS="passed"
-  SUMMARY="偵測到 OpenAI OAuth 過期問題。此為唯讀探測結果，修復需人工重新授權。可芯已完成唯讀報告，不執行任何修復動作。"
-  NEXT_READONLY=false
-  log "OAuth 過期問題已記錄，需人工授權，不呼叫 Codex"
-elif [[ "$oc_config" == "INVALID" ]]; then
-  REQUIRES_APPROVAL=false
-  NEXT_READONLY=true
-  OVERALL_STATUS="passed"
-  SUMMARY="config 驗證失敗，建議進一步唯讀檢查以確認問題範圍。"
-elif [[ "$oc_readyz" == "NOT_READY" && "$oc_version" != "unavailable" ]]; then
-  REQUIRES_APPROVAL=true
-  OVERALL_STATUS="passed"
-  SUMMARY="OpenClaw 未回應 /readyz，可能需要人工重啟。"
+EVIDENCE_SHA=$(sha256sum "$EVIDENCE_FILE" | awk '{print $1}')
+log "probe 完成 | evidence_sha256=$EVIDENCE_SHA"
+
+# =========================================================
+# 二、Codex 分析（codex_executor）
+# =========================================================
+log "步驟2: codex_executor (force_codex=$FORCE_CODEX)"
+
+CODEX_JSON=""
+if CODEX_JSON=$(bash "$CODEX_EXECUTOR" "$EVIDENCE_FILE" "$FORCE_CODEX" 2>>"$LOG"); then
+  CODEX_CALLS=$(echo "$CODEX_JSON" | jq -r '.codex_calls // 0')
+  CACHE_HIT=$(echo "$CODEX_JSON" | jq -r '.cache_hit // false')
+  REQUIRES_APPROVAL=$(echo "$CODEX_JSON" | jq -r '.requires_approval')
+  NEXT_READONLY=$(echo "$CODEX_JSON" | jq -r '.next_readonly_check_recommended // false')
+  CODEX_SUMMARY=$(echo "$CODEX_JSON" | jq -r '.analysis_summary')
+  log "Codex 完成 | codex_calls=$CODEX_CALLS | cache_hit=$CACHE_HIT | requires_approval=$REQUIRES_APPROVAL"
 else
-  OVERALL_STATUS="passed"
-  SUMMARY="唯讀探測完成，無需立即人工介入。"
+  log "ERROR: codex_executor 失敗"
+  exit 1
 fi
 
-# 寫入報告
+# max_codex_calls 限制
+if [[ "$CODEX_CALLS" -gt "$MAX_CODEX" ]]; then
+  log "ERROR: codex_calls ($CODEX_CALLS) > max_codex_calls ($MAX_CODEX)"
+  exit 1
+fi
+
+OVERALL_STATUS="passed"
+
+# =========================================================
+# 三、寫入報告（供 verifier 檢查）
+# =========================================================
+log "步驟3: 寫入報告"
+
 jq -n \
   --arg run_id "$RUN_ID" \
   --arg task_id "$TASK_ID" \
   --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
   --arg mode "$MODE" \
+  --arg goal "$GOAL" \
+  --arg issue "$DETECTED_ISSUE" \
+  --arg sev "$SEVERITY" \
   --arg oc_ver "$oc_version" \
   --arg oc_cfg "$oc_config" \
   --arg oc_rz "$oc_readyz" \
   --arg port "$port_status" \
   --argjson oauth "$oauth_expired_json" \
   --arg overall "$OVERALL_STATUS" \
-  --arg summary "$SUMMARY" \
-  --arg goal "$GOAL" \
-  --arg issue "$DETECTED_ISSUE" \
-  --arg sev "$SEVERITY" \
-  --argjson codex "$CODEX_CALLS" \
+  --arg summary "$CODEX_SUMMARY" \
+  --arg evidence_sha "$EVIDENCE_SHA" \
+  --argjson codex_calls "$CODEX_CALLS" \
   --argjson req_approval "$REQUIRES_APPROVAL" \
   --argjson next_readonly "$NEXT_READONLY" \
+  --argjson cache_hit "$CACHE_HIT" \
+  --arg force_codex "$FORCE_CODEX" \
   '{
     run_id: $run_id,
     task_id: $task_id,
@@ -133,14 +169,16 @@ jq -n \
     },
     overall_status: $overall,
     summary: $summary,
-    codex_calls: $codex,
+    evidence_sha256: $evidence_sha,
+    codex_calls: $codex_calls,
+    codex_cache_hit: $cache_hit,
+    force_codex: $force_codex,
     requires_approval: $req_approval,
     next_readonly_check_recommended: $next_readonly,
     verifier_ready: true
   }' > "$REPORT_FILE"
 
 log "報告已寫入: $REPORT_FILE"
-log "overall_status: $OVERALL_STATUS | codex_calls: $CODEX_CALLS | requires_approval: $REQUIRES_APPROVAL"
+log "overall=$OVERALL_STATUS | codex_calls=$CODEX_CALLS | requires_approval=$REQUIRES_APPROVAL | evidence_sha256=$EVIDENCE_SHA"
 
-# 輸出供 orchestrator 使用
 echo "$REPORT_FILE"

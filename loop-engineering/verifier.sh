@@ -18,7 +18,7 @@ fi
 log "驗證報告: $REPORT_FILE"
 
 # 必要欄位檢查
-REQUIRED_FIELDS=("run_id" "task_id" "executed_at" "mode" "overall_status" "summary" "probe_results" "codex_calls" "requires_approval")
+REQUIRED_FIELDS=("run_id" "task_id" "executed_at" "mode" "overall_status" "summary" "probe_results" "codex_calls" "requires_approval" "evidence_sha256")
 
 all_ok=true
 for field in "${REQUIRED_FIELDS[@]}"; do
