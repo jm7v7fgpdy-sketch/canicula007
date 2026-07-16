@@ -1,0 +1,3 @@
+# Loop Engineering v1.0 - cron 範例（本輪不安裝，不修改現有排程）
+# 每 30 分鐘執行一次自動閉環
+*/30 * * * * bash "$HOME/loop-engineering/run_auto_loop_once.sh" >> "$HOME/loop-engineering/logs/cron.log" 2>&1
